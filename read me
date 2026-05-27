@@ -1,0 +1,128 @@
+🔥 Wildfire Early Warning System – Latakia Governorate
+
+An integrated wildfire early warning system developed using Google Earth Engine for the Governorate of Latakia, Syria.
+
+The system combines multiple environmental and human-related indicators to estimate wildfire risk and support preventive decision-making.
+
+📌 Project Overview
+
+This project aims to develop a spatial wildfire risk assessment and early warning framework by integrating several wildfire-related indicators into a single composite fire risk index.
+
+The system generates:
+
+Dynamic wildfire risk maps
+Partial indicator maps
+Composite wildfire danger maps
+Automatic alerts identifying the top 10 most dangerous settlements
+
+The application includes an interactive user interface that allows users to enter weather and temporal parameters dynamically.
+
+🛰️ Indices Used
+
+The final wildfire risk index is composed of four sub-indicators:
+
+Indicator	Description
+🌿 FDI	Fuel Danger Index
+🌡️ WDI	Weather Danger Index
+⛰️ TDI	Topographic Danger Index
+👥 ADI	Anthropogenic Danger Index
+📊 Composite Fire Risk Equation
+
+The final wildfire risk index is calculated using weighted integration of all indicators:
+
+Composite Risk=0.35×WDI+0.25×FDI+0.20×TDI+0.20×ADI
+
+Composite Risk=0.35×WDI+0.25×FDI+0.20×TDI+0.20×ADI
+
+🌿 Fuel Danger Index (FDI)
+
+The Fuel Danger Index is dynamically generated from:
+
+Vegetation density (NDVI)
+Vegetation moisture (NDMI)
+Forest type classification
+Data Source
+Sentinel-2 Surface Reflectance imagery
+Formula
+FDI=2.5(VegetationType)+1.5(DensityRisk)+1.0(MoistureRisk)
+
+FDI=2.5(VegetationType)+1.5(DensityRisk)+1.0(MoistureRisk)
+
+🌡️ Weather Danger Index (WDI)
+
+The Weather Danger Index is calculated using:
+
+Temperature
+Relative humidity
+Wind speed
+Formula
+WDI=0.4(T)+0.4(RH)+0.2(W)
+
+WDI=0.4(T)+0.4(RH)+0.2(W)
+
+🗺️ System Features
+
+✅ Interactive User Interface
+The system allows users to:
+Select month and year
+Enter weather conditions manually
+Calculate all wildfire indicators dynamically
+✅ Dynamic Visualization
+The application displays:
+Composite fire risk map
+FDI map
+WDI map
+TDI map
+ADI map
+✅ Automated Warning System
+The system automatically identifies:
+The top 10 settlements with the highest wildfire risk values
+This functionality supports:
+Early intervention
+Resource prioritization
+Fire prevention planning
+✅ Export Capabilities
+Users can export:
+FDI maps
+WDI maps
+Composite wildfire risk maps
+Exports are generated as GeoTIFF files directly to Google Drive.
+
+🛰️ Datasets Used
+Dataset	Source
+Sentinel-2 SR Harmonized	Copernicus
+Administrative Boundaries	FAO GAUL
+Roads & Settlements	Local GIS Assets
+Land Use & Forest Types	Local GIS Assets
+🛠️ Technologies
+JavaScript
+Google Earth Engine
+Remote Sensing
+GIS Spatial Analysis
+Sentinel-2 Imagery
+📍 Study Area
+Governorate of Latakia – Syria
+
+🎯 Project Objectives
+Develop an operational wildfire early warning framework
+Integrate environmental and anthropogenic wildfire drivers
+Support wildfire risk management and prevention
+Improve spatial decision-making capabilities
+
+🚀 Future Improvements
+Potential future enhancements include:
+
+Real-time weather integration
+Machine learning wildfire prediction
+Historical wildfire validation
+Mobile alert integration
+Near real-time satellite processing
+
+👤 Author
+Ola Merhej
+GIS & Remote Sensing Specialist
+
+📬 Contact
+LinkedIn: http://www.linkedin.com/in/ola-merhej
+GitHub: https://github.com/olamerhej-maher
+Email: olamerhej@gmail.com
