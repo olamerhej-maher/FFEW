@@ -1,0 +1,496 @@
+/**
+ * Advanced Wildfire Early Warning System - Latakia Governorate
+ * Final Integrated Script (FDI + WDI + Composite Index)
+ * TDI & ADI imported as pre-computed Assets
+ */
+
+// ==================== 1. Importing pre-calculated indicators
+
+var TDI = ee.Image('projects/wildfires-489710/assets/Lattakia_TDI');
+var ADI = ee.Image('projects/wildfires-489710/assets/Lattakia_ADI');
+var greenMask = ee.Image('projects/wildfires-489710/assets/Lattakia_GreenMask');
+
+
+// ==================== 2. Study data ====================
+var admin1 = ee.FeatureCollection("FAO/GAUL/2015/level1");
+var studyArea = admin1.filter(ee.Filter.eq('ADM1_NAME', 'Lattakia'));
+Map.centerObject(studyArea, 10);
+Map.addLayer(studyArea, {color: 'black'}, 'Study Area', false);
+
+// ==================== 3. Importing Assets ====================
+var landUse = ee.FeatureCollection('projects/wildfires-489710/assets/snars18').filterBounds(studyArea);
+var forestTypes = ee.FeatureCollection('projects/wildfires-489710/assets/latakia_landuse_type').filterBounds(studyArea);
+var roads = ee.FeatureCollection('projects/wildfires-489710/assets/road');
+var settlements = ee.FeatureCollection('projects/wildfires-489710/assets/humanitarian_location').filterBounds(studyArea);
+
+// ==================== 4. Fuel Indicator Function (FDI) ====================
+var getDynamicFDI = function(month, year, studyArea) {
+  var s2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+    .filterBounds(studyArea)
+    .filterDate(
+      ee.Date.fromYMD(year, month, 1), 
+      ee.Date.fromYMD(year, month, 1).advance(1, 'month')
+    )
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))
+    .median()
+    .clip(studyArea);
+  
+  var ndvi = s2.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  var ndmi = s2.normalizedDifference(['B8', 'B11']).rename('NDMI');
+  
+  var treeTypeImg = forestTypes
+    .reduceToImage({properties: ['category'], reducer: ee.Reducer.first()})
+    .clip(studyArea).rename('category');
+  
+  var vegTypeRisk = treeTypeImg.expression(
+    "(c == 31) ? 5 : " +
+    "(c == 37 || c == 3 || c == 26) ? 4 : " +
+    "(c == 36 || c == 11 || c == 10 || c == 8 || c == 7 || c == 2) ? 3 : " +
+    "(c == 30 || c == 29 || c == 28 || c == 24 || c == 15 || c == 13 || c == 12 || c == 4 || c == 23 || c == 25 || c == 27) ? 2 : " +
+    "1", {c: treeTypeImg}
+  ).rename('VegType_Risk');
+  
+  var densityRisk = ee.Image(1)
+    .where(ndvi.gte(0.4), 5)
+    .where(ndvi.gte(0.33).and(ndvi.lt(0.4)), 4)
+    .where(ndvi.gte(0.25).and(ndvi.lt(0.33)), 3)
+    .where(ndvi.gte(0.12).and(ndvi.lt(0.25)), 2)
+    .where(ndvi.lt(0.12), 1)
+    .rename('Density_Risk');
+  
+  var moistureRisk = ee.Image(1)
+    .where(ndmi.lte(0.01), 5)
+    .where(ndmi.gt(0.01).and(ndmi.lte(0.1)), 4)
+    .where(ndmi.gt(0.1).and(ndmi.lte(0.16)), 3)
+    .where(ndmi.gt(0.16).and(ndmi.lte(0.23)), 2)
+    .where(ndmi.gt(0.23), 1)
+    .rename('Moisture_Risk');
+  
+  var FDI = vegTypeRisk.multiply(2.5)
+    .add(densityRisk.multiply(1.5))
+    .add(moistureRisk.multiply(1.0))
+    .rename('FDI');
+  
+  return {
+    ndvi: ndvi, ndmi: ndmi,
+    vegTypeRisk: vegTypeRisk, densityRisk: densityRisk,
+    moistureRisk: moistureRisk, FDI: FDI, s2_image: s2
+  };
+};
+
+// ==================== 5. WDI Weather Index Function ====================
+function classifyTemperature(T) {
+  T = Number(T);
+  if (T < 20) return 1; else if (T < 25) return 2;
+  else if (T < 30) return 3; else if (T < 35) return 4;
+  else return 5;
+}
+
+function classifyHumidity(RH) {
+  RH = Number(RH);
+  if (RH > 70) return 1; else if (RH > 50) return 2;
+  else if (RH > 30) return 3; else if (RH > 20) return 4;
+  else return 5;
+}
+
+function classifyWind(W) {
+  W = Number(W);
+  if (W < 5) return 1; else if (W < 10) return 2;
+  else if (W < 20) return 3; else if (W < 30) return 4;
+  else return 5;
+}
+
+function calculateWDI(T, RH, W, greenMask) {
+  var Tc = classifyTemperature(T);
+  var RHc = classifyHumidity(RH);
+  var Wc = classifyWind(W);
+  var wdiValue = (0.4 * Tc) + (0.4 * RHc) + (0.2 * Wc);
+  
+  var wdi = ee.Image.constant(wdiValue).rename('WDI').clip(greenMask);
+  var tempRisk = ee.Image.constant(Tc).rename('Temperature_Risk').clip(greenMask);
+  var humidRisk = ee.Image.constant(RHc).rename('Humidity_Risk').clip(greenMask);
+  var windRisk = ee.Image.constant(Wc).rename('Wind_Risk').clip(greenMask);
+  
+  return {
+    WDI: wdi, tempRisk: tempRisk, humidRisk: humidRisk, windRisk: windRisk,
+    classifications: {temperature: Tc, humidity: RHc, wind: Wc, wdi: wdiValue}
+  };
+}
+
+// ==================== 6. The composite final index function ====================
+var calculateCompositeIndex = function(fdi, wdi, tdi, adi, mask) {
+  // Standardizing measurements to a range of 1-5
+  var tdiNorm = tdi.subtract(1.4).divide(7.0 - 1.4).multiply(4).add(1);
+  var adiNorm = adi.subtract(8).divide(20 - 8).multiply(4).add(1);
+  var fdiNorm = fdi.subtract(5).divide(25 - 5).multiply(4).add(1);
+  var wdiNorm = wdi; 
+  
+  // Weight application
+  var compositeIndex = tdiNorm.multiply(0.20)
+    .add(adiNorm.multiply(0.20))
+    .add(fdiNorm.multiply(0.25))
+    .add(wdiNorm.multiply(0.35))
+    .rename('Composite_Fire_Risk');
+  
+  // Green Mask application
+  var maskedComposite = compositeIndex.updateMask(mask);
+  
+  return {
+    composite: maskedComposite,
+    tdiNorm: tdiNorm.rename('TDI_Normalized'),
+    adiNorm: adiNorm.rename('ADI_Normalized'),
+    fdiNorm: fdiNorm.rename('FDI_Normalized'),
+    wdiNorm: wdiNorm.rename('WDI_Normalized')
+  };
+};
+
+// ==================== 7. User Interface  ===================
+var panel = ui.Panel({
+  style: {
+    width: '580px', padding: '8px',
+    position: 'top-right',
+    backgroundColor: 'rgba(255, 255, 255, 0.95)'
+  }
+});
+
+// title
+panel.add(ui.Label('🔥 Wildfire Early Warning System - Latakia', {
+  fontSize: '14px', fontWeight: 'bold', color: '#c0392b',
+  margin: '0 0 8px 0', textAlign: 'center'
+}));
+
+panel.add(ui.Panel({style: {height: '1px', backgroundColor: '#bdc3c7', margin: '0 0 8px 0'}}));
+
+// Describe the weather variables
+var weatherRow = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style: {margin: '0 0 8px 0'}
+});
+
+var tempCol = ui.Panel({layout: ui.Panel.Layout.flow('vertical'), style: {margin: '0 8px 0 0', width: '140px'}});
+tempCol.add(ui.Label('🌡️ Temperature (°C):', {fontSize: '11px', fontWeight: 'bold', margin: '0 0 3px 0'}));
+var tIn = ui.Textbox({placeholder: 'Enter temp...', value: '35', style: {width: '130px', fontSize: '12px'}});
+tempCol.add(tIn);
+weatherRow.add(tempCol);
+
+var humidCol = ui.Panel({layout: ui.Panel.Layout.flow('vertical'), style: {margin: '0 8px 0 0', width: '140px'}});
+humidCol.add(ui.Label('💧 Humidity (%):', {fontSize: '11px', fontWeight: 'bold', margin: '0 0 3px 0'}));
+var rIn = ui.Textbox({placeholder: 'Enter humidity...', value: '40', style: {width: '130px', fontSize: '12px'}});
+humidCol.add(rIn);
+weatherRow.add(humidCol);
+
+var windCol = ui.Panel({layout: ui.Panel.Layout.flow('vertical'), style: {margin: '0 0 0 0', width: '140px'}});
+windCol.add(ui.Label('💨 Wind (km/h):', {fontSize: '11px', fontWeight: 'bold', margin: '0 0 3px 0'}));
+var wIn = ui.Textbox({placeholder: 'Enter wind...', value: '20', style: {width: '130px', fontSize: '12px'}});
+windCol.add(wIn);
+weatherRow.add(windCol);
+
+panel.add(weatherRow);
+
+// Describe the date
+var dateRow = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style: {margin: '0 0 8px 0'}
+});
+
+var monthCol = ui.Panel({layout: ui.Panel.Layout.flow('vertical'), style: {margin: '0 8px 0 0', width: '215px'}});
+monthCol.add(ui.Label('🛰️ Month:', {fontSize: '11px', fontWeight: 'bold', margin: '0 0 3px 0'}));
+var mIn = ui.Select({
+  items: [
+    {label: 'May', value: '5'}, {label: 'June', value: '6'},
+    {label: 'July', value: '7'}, {label: 'August', value: '8'},
+    {label: 'September', value: '9'}, {label: 'October', value: '10'}
+  ],
+  value: '7', style: {width: '205px', fontSize: '12px'}
+});
+monthCol.add(mIn);
+dateRow.add(monthCol);
+
+var yearCol = ui.Panel({layout: ui.Panel.Layout.flow('vertical'), style: {margin: '0 0 0 0', width: '215px'}});
+yearCol.add(ui.Label('📅 Year:', {fontSize: '11px', fontWeight: 'bold', margin: '0 0 3px 0'}));
+var yIn = ui.Select({
+  items: [
+    {label: '2020', value: '2020'}, {label: '2021', value: '2021'},
+    {label: '2022', value: '2022'}, {label: '2023', value: '2023'},
+    {label: '2024', value: '2024'}, {label: '2025', value: '2025'}, {label: '2026', value: '2026'}
+  ],
+  value: '2025', style: {width: '205px', fontSize: '12px'}
+});
+yearCol.add(yIn);
+dateRow.add(yearCol);
+
+panel.add(dateRow);
+
+panel.add(ui.Panel({style: {height: '1px', backgroundColor: '#bdc3c7', margin: '5px 0'}}));
+
+// Classification Guide
+var showInfoBtn = ui.Button({
+  label: '📋 Classification Guide ▼',
+  style: {fontSize: '10px', padding: '3px 8px', margin: '0 0 5px 0'}
+});
+
+var infoPanel = ui.Panel({
+  style: {backgroundColor: '#ecf0f1', padding: '8px', margin: '0 0 5px 0', shown: false}
+});
+
+infoPanel.add(ui.Label(
+  '🌡️ T: 1:<20 | 2:20-25 | 3:25-30 | 4:30-35 | 5:>35°C\n' +
+  '💧 RH: 1:>70 | 2:50-70 | 3:30-50 | 4:20-30 | 5:<20%\n' +
+  '💨 W: 1:<5 | 2:5-10 | 3:10-20 | 4:20-30 | 5:>30 km/h\n' +
+  '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n' +
+  '🔥 WDI = 0.4T + 0.4RH + 0.2W (Range: 1-5)\n' +
+  '🌿 FDI = 2.5Veg + 1.5Dens + 1.0Moist (5-25)\n' +
+  '📊 Composite = 0.35WDI+0.25FDI+0.20TDI+0.20ADI',
+  {fontSize: '10px', whiteSpace: 'pre', color: '#2c3e50'}
+));
+
+panel.add(showInfoBtn);
+panel.add(infoPanel);
+
+showInfoBtn.onClick(function() {
+  if (infoPanel.style().get('shown')) {
+    infoPanel.style().set('shown', false);
+    showInfoBtn.setLabel('📋 Classification Guide ▼');
+  } else {
+    infoPanel.style().set('shown', true);
+    showInfoBtn.setLabel('📋 Classification Guide ▲');
+  }
+});
+
+// control buttons
+var buttonRow = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style: {margin: '8px 0 0 0'}
+});
+
+var computeBtn = ui.Button({
+  label: '🔄 Calculate All',
+  style: {
+    backgroundColor: '#e74c3c', color: 'black',
+    padding: '8px 15px', fontSize: '12px', width: '140px', margin: '0 0 0 8px'
+  }
+});
+
+var exportBtn = ui.Button({
+  label: '💾 Export to Drive',
+  style: {
+    backgroundColor: '#3498db', color: 'black',
+    padding: '8px 15px', fontSize: '12px', width: '140px', margin: '0 0 0 8px'
+  }
+});
+
+var clearBtn = ui.Button({
+  label: '🗺️ Clear Map',
+  style: {
+    backgroundColor: '#95a5a6', color: 'black',
+    padding: '8px 15px', fontSize: '12px', width: '120px', margin: '0 0 0 8px'
+  }
+});
+
+var exportCompositeBtn = ui.Button({
+  label: '📊 Export Final',
+  style: {
+    backgroundColor: '#27ae60', color: 'black',
+    padding: '8px 10px', fontSize: '11px', width: '120px', margin: '0 0 0 8px'
+  }
+});
+
+buttonRow.add(computeBtn);
+buttonRow.add(exportBtn);
+buttonRow.add(clearBtn);
+buttonRow.add(exportCompositeBtn);
+panel.add(buttonRow);
+
+// result board
+var resultPanel = ui.Panel({
+  style: {
+    backgroundColor: '#2c3e50', padding: '10px',
+    margin: '8px 0 0 0', borderRadius: '5px'
+  }
+});
+
+var resultLabel = ui.Label('👈 Enter parameters and click Calculate', {
+  color: 'black', fontSize: '12px', whiteSpace: 'pre'
+});
+resultPanel.add(resultLabel);
+
+panel.add(resultPanel);
+Map.add(panel);
+
+// ==================== 8. Button Functions ====================
+var currentWDI = null;
+var currentFDI = null;
+var currentComposite = null;
+
+// calculating button
+computeBtn.onClick(function() {
+  var T = tIn.getValue();
+  var RH = rIn.getValue();
+  var W = wIn.getValue();
+  var month = parseInt(mIn.getValue());
+  var year = parseInt(yIn.getValue());
+  
+  if (isNaN(T) || isNaN(RH) || isNaN(W) || T === '' || RH === '' || W === '') {
+    resultLabel.setValue('❌ Please enter valid numbers!');
+    return;
+  }
+  
+  resultLabel.setValue('⏳ Calculating all indicators...');
+  
+  try {
+    // Calculating dynamic indicators
+    currentWDI = calculateWDI(T, RH, W, studyArea.geometry());
+    currentFDI = getDynamicFDI(month, year, studyArea.geometry());
+    
+    // Calculating the composite index
+    var compositeResults = calculateCompositeIndex(
+      currentFDI.FDI, currentWDI.WDI, TDI, ADI, greenMask
+    );
+    currentComposite = compositeResults.composite;
+    
+    // display results
+    var res = currentWDI.classifications;
+    var outputText = 
+      '✅ Calculation Complete! (' + month + '/' + year + ')\n' +
+      '━━━━━━━━━━━━━━━━━━━━━━━━━━\n' +
+      '🌡️ T:' + T + '°C(C' + res.temperature + ') ' +
+      '💧 RH:' + RH + '%(C' + res.humidity + ')\n' +
+      '💨 W:' + W + 'km/h(C' + res.wind + ') ' +
+      '🔥 WDI:' + res.wdi.toFixed(1) + '\n' +
+      '🌿 FDI | ⛰️ TDI | 👥 ADI: Calculated\n' +
+      '📊 Final Composite Index: Ready';
+    
+    resultLabel.setValue(outputText);
+    
+    // updating map
+    Map.clear();
+    Map.addLayer(studyArea, {color: 'black'}, 'Study Area', false);
+    
+    // Add final indices
+    Map.addLayer(currentComposite, {
+      min: 1, max: 5,
+      palette: ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8b0000']
+    }, '📊 COMPOSITE Fire Risk Index', true);
+    
+    Map.addLayer(currentWDI.WDI, {
+      min: 1, max: 5,
+      palette: ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8b0000']
+    }, '🔥 WDI', false);
+    
+    Map.addLayer(currentFDI.FDI, {
+      min: 5, max: 25,
+      palette: ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8e44ad']
+    }, '🌿 FDI', false);
+    
+    Map.addLayer(TDI, {
+      min: 1.4, max: 7.0,
+      palette: ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8e44ad']
+    }, '⛰️ TDI', false);
+    
+    Map.addLayer(ADI, {
+      min: 8, max: 20,
+      palette: ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8e44ad']
+    }, '👥 ADI', false);
+    
+    print('✅  all inides were successfully calculated');
+    print('📊 Composite Index:', month + '/' + year);
+    
+  } catch (error) {
+    resultLabel.setValue('❌ Error: ' + error.toString());
+    print('❌  error:', error);
+  }
+});
+
+// Export button
+exportBtn.onClick(function() {
+  if (!currentWDI || !currentFDI) {
+    resultLabel.setValue('⚠️ Calculate first!');
+    return;
+  }
+  
+  var month = parseInt(mIn.getValue());
+  var year = parseInt(yIn.getValue());
+  var dateStr = year + '_' + ('0' + month).slice(-2);
+  
+  // exporting FDI
+  Export.image.toDrive({
+    image: currentFDI.FDI,
+    description: 'Lattakia_FDI_' + dateStr,
+    fileNamePrefix: 'Fire_conference/Lattakia_FDI_' + dateStr,
+    folder: 'Fire_conference', scale: 10,
+    region: studyArea.geometry(), maxPixels: 1e13,
+    fileFormat: 'GeoTIFF', crs: 'EPSG:4326'
+  });
+  
+  // exporting WDI
+  Export.image.toDrive({
+    image: currentWDI.WDI,
+    description: 'Lattakia_WDI_' + dateStr,
+    fileNamePrefix: 'Fire_conference/Lattakia_WDI_' + dateStr,
+    folder: 'Fire_conference', scale: 30,
+    region: studyArea.geometry(), maxPixels: 1e13,
+    fileFormat: 'GeoTIFF', crs: 'EPSG:4326'
+  });
+  
+  resultLabel.setValue('💾 Export tasks added! Check Tasks tab');
+  print('✅ تمت إضافة مهام تصدير FDI + WDI');
+});
+
+// Export button for final index
+exportCompositeBtn.onClick(function() {
+  if (!currentComposite) {
+    resultLabel.setValue('⚠️ Calculate first!');
+    return;
+  }
+  
+  var month = parseInt(mIn.getValue());
+  var year = parseInt(yIn.getValue());
+  var dateStr = year + '_' + ('0' + month).slice(-2);
+  
+  Export.image.toDrive({
+    image: currentComposite,
+    description: 'Lattakia_Composite_Fire_Risk_' + dateStr,
+    fileNamePrefix: 'Fire_conference/Lattakia_Composite_Fire_Risk_' + dateStr,
+    folder: 'Fire_conference', scale: 30,
+    region: studyArea.geometry(), maxPixels: 1e13,
+    fileFormat: 'GeoTIFF', crs: 'EPSG:4326'
+  });
+  
+  resultLabel.setValue('📊 Final index export added!');
+  print('✅ تمت إضافة تصدير المؤشر النهائي المركب');
+});
+
+// Map Clear button
+clearBtn.onClick(function() {
+  Map.clear();
+  Map.addLayer(studyArea, {color: 'black'}, 'Study Area', false);
+  Map.centerObject(studyArea, 9);
+  resultLabel.setValue('🗺️ Map cleared');
+});
+
+// ==================== 9. Adding a visual aid to the final indicator ====================
+var legend = ui.Panel({
+  style: {position: 'bottom-left', padding: '8px 15px'}
+});
+
+legend.add(ui.Label('Composite Fire Risk', {fontWeight: 'bold', fontSize: '14px'}));
+
+var palette = ['#2ecc71', '#f1c40f', '#e67e22', '#e74c3c', '#8b0000'];
+var names = ['Very Low (1)', 'Low (2)', 'Medium (3)', 'High (4)', 'Very High (5)'];
+
+for (var i = 0; i < 5; i++) {
+  legend.add(ui.Panel({
+    widgets: [
+      ui.Label({style: {backgroundColor: palette[i], padding: '8px', margin: '0 0 4px 0'}}),
+      ui.Label({value: names[i], style: {margin: '0 0 4px 6px'}})
+    ],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  }));
+}
+
+Map.add(legend);
+
+// ==================== 10. set up ====================
+print('🟢 early warning system is ready');
+print('inserting weather parametrs Calculate All');
+print('Fire Index = 0.35×WDI + 0.25×FDI + 0.20×TDI + 0.20×ADI');
